@@ -39,6 +39,9 @@ jobs:
       # `bundle exec rake release` with OIDC credentials. The Rakefile turns off its git tagging/pushing:
       # the X.Y.Z tag that triggered this run is the release tag.
       - uses: rubygems/release-gem@v1
+        with:
+          # RubyGems.org account that owns the gem; required for the first push via a pending trusted publisher
+          owner: "149137"
 
       - name: GitHub release
         env:
