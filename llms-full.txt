@@ -1,0 +1,719 @@
+# Account
+
+All methods can raise `AuthError`, `BannedError`, `RateLimitError` and `TransportError`.
+
+## payment
+
+Money and bonus balances.
+
+```ruby
+payment # => { "payment" => Hash | nil, "bonus" => Hash | nil }
+```
+
+`payment`: `{ "id", "id_user", "spent", "income_usd", "income_now", "created_at", "updated_at", "balance" }` — the amounts are JSON **numbers** here, unlike everywhere else. `bonus`: `{ "id", "user_id", "balance", "created_at", "updated_at" }` with `balance` a decimal String; `nil` until the first bonus. For the money balance as a String use [`client.balance`](https://on-org.github.io/onlineproxy-ruby-api/client#balance).
+
+```ruby
+balances = client.account.payment
+```
+
+## check_balance
+
+Whether the balances cover `count` proxies at `price` each, and how the payment would be split (bonus balance first).
+
+```ruby
+check_balance(price, count) # => { "enough", "lack", "bonus_usage", "bonus_left", "bonus_credit", "balance_usage", "balance_left" }
+```
+
+| Param   | Type      | Description              |
+| ------- | --------- | ------------------------ |
+| `price` | `String`  | Price of one proxy, USD. |
+| `count` | `Integer` | 1–10.                    |
+
+Amounts are decimal Strings.
+
+```ruby
+check = client.account.check_balance("2.50", 3)
+puts "short by #{check["lack"]} USD" unless check["enough"]
+```
+
+Errors: `ValidationError`, `ApiError` with `status` 200 for a billing error (`Payment not found!`).
+
+## periods
+
+Rental periods in days. Deprecated by the server: prefer [`sale.pools`](https://on-org.github.io/onlineproxy-ruby-api/sale#pools).
+
+```ruby
+periods # => [Integer]
+```
+
+```ruby
+periods = client.account.periods # => [1, 7, 14, 30]
+```
+
+## fee
+
+The service fee included in catalog prices: `percent` of the price, at least `min`. Purchases below `min` are refused.
+
+```ruby
+fee # => { "percent" => Numeric, "min" => String }
+```
+
+```ruby
+fee = client.account.fee
+```
+
+
+# Changelog
+
+The full history is in [CHANGELOG.md](https://github.com/on-org/onlineproxy-ruby-api/blob/main/CHANGELOG.md){rel="&#x22;nofollow&#x22;"}.
+
+## 1.0.0
+
+First release.
+
+- One client, `OnlineProxy::Client.new(api_key:)`, with four sections: `client.client` (Client API), `client.sale`, `client.orders`, `client.account` — the whole buyer API.
+- Results are Hashes with the server's keys; money stays a decimal String.
+- Typed errors by HTTP status: `ApiError`, `AuthError`, `BannedError`, `NotFoundError`, `ValidationError`, `RateLimitError` (`retry_after`), `TransportError`.
+- Zero runtime dependencies (`Net::HTTP` + `JSON`), Ruby 3.0+.
+- `OnlineProxy::MockOnlineProxy`, an offline fake of the API for your tests — see [Testing](https://on-org.github.io/onlineproxy-ruby-api/testing).
+
+
+# Client API
+
+The Client API (`https://onlineproxy.io/api/client/v1`) is the minimal integration: check prices, buy one proxy, manage it. A proxy here is the same object as an order in [`client.orders`](https://on-org.github.io/onlineproxy-ruby-api/orders): `proxy["id"]` works there too.
+
+Filter: `{ geo_country:, geo_region:, geo_city:, geo_operator:, type: ["private" | "shared"], protocol: ["http" | "socks5"] }` — lists of Strings, empty or absent = any value.
+
+Proxy: `{ "id", "login", "password", "protocol", "host", "port", "geo_country", "geo_city", "geo_operator", "private", "rotate_ip_url", "rotate_ip_freq", "rotate_ip_freq_options", "city_rotation", "rotate_city_freq", "start_at", "stop_at" }`. `login`/`password`/`geo_city`/`geo_operator` may be `nil`; `rotate_ip_url` is `nil` when the IP cannot be rotated on demand.
+
+All methods can raise `AuthError` (401), `BannedError` (456), `RateLimitError` (429, 60 requests per minute) and `TransportError`.
+
+## balance
+
+Account balance in USD.
+
+```ruby
+balance # => { "balance" => String }
+```
+
+`balance` is a decimal String with 2 decimals, negative when below zero.
+
+```ruby
+client.client.balance["balance"] # => "97.50"
+```
+
+## filters
+
+Filter values of the proxies available for purchase under the given filters.
+
+```ruby
+filters(filter = nil) # => { "geo_country" => [...], "geo_region" => [...], "geo_city" => [...], ... }
+```
+
+Keys: `geo_country` (Strings, may hold `nil`), `geo_region` (same), `geo_city` (`{ "geo_city", "geo_country" }`), `geo_operator` (`{ "geo_operator", "geo_country" }`), `type`, `protocol`. The server may send any list as an object with numeric keys (`{"0": "RU", "2": "BG"}`); the client always returns Arrays, in order.
+
+```ruby
+cities = client.client.filters(geo_country: ["DE"])["geo_city"]
+```
+
+Errors: `ValidationError` for malformed filters.
+
+## tariffs
+
+Purchase periods under the filters with their current minimum price.
+
+```ruby
+tariffs(filter = nil) # => [{ "period" => Integer, "price" => String }]
+```
+
+`[]` when nothing is available. Pass `period` and `price` unchanged to `order`.
+
+```ruby
+tariffs = client.client.tariffs(geo_country: ["DE"], type: ["private"])
+```
+
+## order
+
+Buys one proxy and charges the balance. Not idempotent: each call buys a new proxy.
+
+```ruby
+order(period: Integer, price: String, filters: nil) # => proxy Hash
+```
+
+| Param     | Type      | Description                                                                                                   |
+| --------- | --------- | ------------------------------------------------------------------------------------------------------------- |
+| `filters` | `Hash`    | A filter plus `city_rotation: true` (only proxies with city rotation). Use the same filters as for `tariffs`. |
+| `period`  | `Integer` | Days, a `period` of `tariffs`.                                                                                |
+| `price`   | `String`  | Must equal the current `price` of that period for the same filters (higher too is refused).                   |
+
+```ruby
+proxy = client.client.order(filters: { geo_country: ["DE"] }, period: 1, price: "2.50")
+```
+
+Errors: `ApiError` 400 `No proxies available to order` (nothing matches, or the price is not the current one) or `Low Balance`; `ValidationError` (a missing period, a price that is not a String).
+
+## proxies
+
+Your proxies, without pagination, in no guaranteed order.
+
+```ruby
+proxies(expired: nil) # => [proxy Hash]
+```
+
+Default: active proxies. `expired: true`: only finished ones (expired or refunded). Proxies of auto-renewal orders that have not started are in neither list.
+
+```ruby
+active = client.client.proxies
+finished = client.client.proxies(expired: true)
+```
+
+## proxy
+
+One proxy, in any state.
+
+```ruby
+proxy(id) # => proxy Hash
+```
+
+```ruby
+proxy = client.client.proxy(3122)
+```
+
+Errors: `NotFoundError`, `AuthError` 403 (another account's proxy).
+
+## update_proxy
+
+Changes the automatic IP and city rotation frequency. `0` disables it.
+
+```ruby
+update_proxy(id, rotate_ip_freq: nil, rotate_city_freq: nil) # => proxy Hash
+```
+
+| Param              | Type                      | Description                                    |
+| ------------------ | ------------------------- | ---------------------------------------------- |
+| `rotate_ip_freq`   | `Integer`                 | Minutes, 0–60. Non-zero needs `rotate_ip_url`. |
+| `rotate_city_freq` | `0`, `2`, `8`, `12`, `24` | Hours. Non-zero needs `city_rotation`.         |
+
+```ruby
+proxy = client.client.update_proxy(3122, rotate_ip_freq: 5)
+```
+
+Errors: `ValidationError` (out of range, unsupported rotation), `ApiError` 400 `Proxy expired.`, `NotFoundError`.
+
+## rotate_city
+
+Queues a change of the proxy server within the same city. Once per 180 s per proxy.
+
+```ruby
+rotate_city(id) # => true
+```
+
+```ruby
+client.client.rotate_city(3122)
+```
+
+Errors: `RateLimitError` (cooldown; `retry_after` holds the seconds left), `ApiError` 400 (no city rotation, or not active).
+
+## fingerprint_profiles
+
+TCP-fingerprint profiles a private proxy supports, and the current one.
+
+```ruby
+fingerprint_profiles(id) # => { "profiles" => [String], "current" => String | nil }
+```
+
+```ruby
+profiles = client.client.fingerprint_profiles(3122)["profiles"]
+```
+
+Errors: `ApiError` 400 `Provider doesn't support fingerprint.` (shared proxy or provider without fingerprints).
+
+## set_fingerprint
+
+Sets the TCP-fingerprint profile, or resets it to the provider default with `nil`.
+
+```ruby
+set_fingerprint(id, value) # => true
+```
+
+```ruby
+client.client.set_fingerprint(3122, "Windows 7")
+client.client.set_fingerprint(3122, nil)
+```
+
+Errors: `ValidationError` (`Invalid fingerprint value.`), `ApiError` 400 (not active, provider error).
+
+## rotate
+
+Queues an IP rotation of the proxy. Once per 120 s per proxy. Authorized by the proxy's rotation token, not by the API token: no `Authorization` header is sent.
+
+```ruby
+rotate(token_or_url) # => true
+```
+
+Pass the whole `rotate_ip_url` or its `token` value. Anyone with that URL can rotate the IP: keep it secret.
+
+```ruby
+proxy = client.client.proxy(3122)
+client.client.rotate(proxy["rotate_ip_url"]) if proxy["rotate_ip_url"]
+```
+
+`true` means the rotation is queued, not done. Errors: `RateLimitError` (cooldown), `ApiError` 400 `Proxy expired or doesn't exist.`, `ValidationError` (a missing or malformed token).
+
+
+# Orders
+
+An order is a bought proxy; its `id` is the proxy `id` of the [Client API](https://on-org.github.io/onlineproxy-ruby-api/client).
+
+Order: `{ "id", "proxy_id", "user_id", "login", "password", "protocol", "host", "port", "ip_version", "private", "geo_country", "geo_region", "geo_city", "geo_operator", "rotate_ip_token", "rotate_ip_freq", "ip_rotated_at", "city_rotation", "rotate_city_freq", "city_rotated_at", "credentials_changed_at", "credentials_change_seen_at", "fingerprint", "price", "fee", "income", "bonus", "prolong_period", "prolong_status", "prolong_order_id", "period", "batch_order_id", "stop_at", "created_at", "updated_at" }`. Money fields are decimal Strings.
+
+All methods can raise `AuthError` (401, or 403 for another account's order), `NotFoundError`, `BannedError`, `RateLimitError` and `TransportError`.
+
+## list
+
+Your orders, newest first, 15 per page.
+
+```ruby
+list(from: nil, to: nil, page: nil) # => { "data" => [...], "links" => {...}, "meta" => {...} }
+```
+
+| Param        | Type      | Description                                                                                            |
+| ------------ | --------- | ------------------------------------------------------------------------------------------------------ |
+| `from`, `to` | `String`  | Creation time bounds, inclusive. Prefer ISO-8601 with an offset: a value without one is read as UTC+3. |
+| `page`       | `Integer` | From 1.                                                                                                |
+
+The whole paginator is returned: `links` `{ "first", "last", "prev", "next" }`, `meta` `{ "current_page", "from", "last_page", "links", "path", "per_page", "to", "total" }` (`from`/`to` are `nil` on an empty page). Each item is an order plus `proxy`, `cashback`, `debit_bonus_transaction`, `credit_bonus_transaction`.
+
+```ruby
+page = client.orders.list(page: 1)
+puts "#{page["meta"]["total"]} orders"
+```
+
+## update
+
+Changes rotation intervals and auto-renewal; omitted keys keep their values.
+
+```ruby
+update(id, rotate_ip_freq: Integer, rotate_city_freq: Integer, prolong_period: Integer) # => order Hash
+```
+
+| Param              | Type                      | Description                                                                                                  |
+| ------------------ | ------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `rotate_ip_freq`   | `Integer`                 | Minutes, 0–60; `0` — off.                                                                                    |
+| `rotate_city_freq` | `0`, `2`, `8`, `12`, `24` | Hours; `0` — off.                                                                                            |
+| `prolong_period`   | `Integer`, `nil`          | Auto-renewal period, days; `nil` turns it off (it is sent as `null`, so pass the key only when you mean it). |
+
+```ruby
+order = client.orders.update(3122, prolong_period: 30)
+client.orders.update(3122, prolong_period: nil) # auto-renewal off
+```
+
+Errors: `ValidationError` (`The selected renewal period is not available.`, `Renewal is not available.`), `ApiError` 400 `Proxy expired.`.
+
+## rotate
+
+Queues an IP rotation. Once per 60 s per order.
+
+```ruby
+rotate(id) # => { "rotate_ip_available_in" => Integer }
+```
+
+```ruby
+wait = client.orders.rotate(3122)["rotate_ip_available_in"]
+```
+
+Errors: `RateLimitError` (cooldown), `ApiError` 400 (no IP rotation, or not active).
+
+## credentials
+
+Current connection settings of an active order. 10 requests per minute per user.
+
+```ruby
+credentials(id) # => { "protocol", "host", "port", "login", "password" }
+```
+
+```ruby
+creds = client.orders.credentials(3122)
+```
+
+Errors: `ApiError` 400 `Order is not on sale`.
+
+## external_ip
+
+The IP address seen through the proxy. Can take about 10 s.
+
+```ruby
+external_ip(id) # => { "ip" => String }
+```
+
+```ruby
+ip = client.orders.external_ip(3122)["ip"]
+```
+
+Errors: `ApiError` 400 (not active, IP not determined).
+
+## vpn_config
+
+Downloads the OpenVPN configuration of an active order whose provider supports it.
+
+```ruby
+vpn_config(id) # => OnlineProxy::VpnConfig
+```
+
+`OnlineProxy::VpnConfig` is a `Struct` with `content_type` (`"text/plain"` for a `config.ovpn`, or `"application/zip"`, depending on the provider), `filename` (from `Content-Disposition`, `nil` when absent) and `bytes` (a binary String).
+
+```ruby
+file = client.orders.vpn_config(3122)
+File.binwrite(file.filename || "config.ovpn", file.bytes)
+```
+
+Errors: `ApiError` 400 (not active, no VPN), `ApiError` 500 (invalid provider answer).
+
+## change_protocol
+
+Switches the proxy to another protocol, at most twice per order. Credentials or even the proxy may change: apply the `to` values.
+
+```ruby
+change_protocol(id, protocol) # => { "id", "order_id", "changes", "created_at", "updated_at" }
+```
+
+`changes`: any of `protocol`, `login`, `password`, `host`, `port`, `proxy_id`, each `{ "from", "to" }`.
+
+```ruby
+changes = client.orders.change_protocol(3122, "socks5")["changes"]
+```
+
+Errors: `ApiError` 400 `Protocol change is not available.`, `RateLimitError` (a change in progress, `retry_after` `nil`), `ValidationError`.
+
+## recover
+
+Queues a recovery of a non-working private proxy: health check, reboot, check again and, with `replace_allowed`, a replacement.
+
+```ruby
+recover(id, replace_allowed: true) # => recovery Hash
+```
+
+Recovery: `{ "id", "order_id", "replace_allowed", "state", "precheck", "reboot", "postcheck", "replace", "replace_changes", "status", "ticket_id", "available_in", "created_at", "updated_at" }`. `status` is `nil` while in progress.
+
+```ruby
+recovery = client.orders.recover(3122, replace_allowed: false)
+```
+
+Errors: `ApiError` 400 `Recovery is not supported.` / `Order is not on sale`, `RateLimitError` (the previous recovery is not finished, or the reboot interval).
+
+## recovery
+
+A recovery; poll it until `status` is not `nil`.
+
+```ruby
+recovery(recovery_id) # => recovery Hash
+```
+
+```ruby
+status = client.orders.recovery(7)["status"]
+```
+
+Errors: `NotFoundError` `ProxyRecovery not found.`.
+
+## feedback
+
+Creates the order feedback, or updates it; omitted fields keep their values.
+
+```ruby
+feedback(id, rating: nil, review: nil) # => { "id", "order_id", "rating", "review", "created_at", "updated_at" }
+```
+
+`rating`: `true` — good, `false` — bad. `review`: 4–255 characters.
+
+```ruby
+client.orders.feedback(3122, rating: true, review: "Stable and fast")
+```
+
+Errors: `ValidationError`.
+
+
+# Sale
+
+The sale part of the cabinet API (`https://onlineproxy.io/api/v1`). Prices are grouped into pools: one per period, country, type and price. Buy at a pool `price` exactly.
+
+Purchase filters: `{ geo_country:, geo_region:, geo_city:, geo_operator:, type:, protocol:, city_rotation: }` — lists (empty = any) plus a boolean. The server echoes stored filters with every key present (`{ "geo_country" => [], …, "city_rotation" => false }`). Periods are days: `1`, `7`, `14`, `30`.
+
+All methods except `catalog` and `countries` need a token and can raise `AuthError`, `BannedError`, `RateLimitError` (120 requests per minute) and `TransportError`.
+
+## catalog
+
+Public price overview per country. No token needed.
+
+```ruby
+catalog # => [{ "country", "types", "periods" }]
+```
+
+`types`: `[{ "type" => "shared", "price" }, { "type" => "private", "price" }]`; `periods`: `[{ "period" => 1 | 7 | 30, "types" }]`. `price` is `nil` when not in stock.
+
+```ruby
+catalog = client.sale.catalog
+```
+
+## countries
+
+Country codes enabled for the catalog, sorted. No token needed. Not the list of countries in stock.
+
+```ruby
+countries # => [String]
+```
+
+```ruby
+codes = client.sale.countries # => ["AD", "AE", ...]
+```
+
+## pools
+
+Sale pools with the stock at each price.
+
+```ruby
+pools(filter = nil, period: nil, city_rotation: nil) # => [{ "filters", "count", "price", "period" }]
+```
+
+`filters` of a pool: `{ "geo_country", "type" }`; `count` is the stock at that price.
+
+```ruby
+pools = client.sale.pools({ geo_country: ["DE"] }, period: 7)
+```
+
+Errors: `ValidationError`.
+
+## offer
+
+What `count` purchases of a pool would get. Here `filters[:type]` is a single String.
+
+```ruby
+offer(filters: Hash, period: Integer, price: String, count: Integer) # => offer Hash
+```
+
+| Param     | Type      | Description                                                              |
+| --------- | --------- | ------------------------------------------------------------------------ |
+| `filters` | `Hash`    | Purchase filters with a required single `type: "private"` or `"shared"`. |
+| `period`  | `Integer` | Days.                                                                    |
+| `price`   | `String`  | A pool price.                                                            |
+| `count`   | `Integer` | 1–10.                                                                    |
+
+Offer: `{ "geo_city" => [String], "geo_operator" => [String], "rotate" => { "configurable", "freq" } | nil, "network" => ["3g" | "4g" | "5g"], "vpn", "fingerprint_supported" }`.
+
+```ruby
+offer = client.sale.offer(filters: { type: "shared", geo_country: ["US"] }, period: 7, price: "5.00", count: 2)
+```
+
+Errors: `ApiError` 400 `No proxies available to order` (no pool at this price or not enough stock), `ValidationError`.
+
+## order_many
+
+Buys one proxy from a pool and debits the balance (bonus balance first, up to 30 % of the price). Synchronous: returns the created order. The name is kept for parity with the other SDKs.
+
+```ruby
+order_many(period: Integer, price: String, filters: nil, proxy_id: nil, referrer_shop_id: nil) # => order Hash
+```
+
+| Param                          | Type                | Description                                           |
+| ------------------------------ | ------------------- | ----------------------------------------------------- |
+| `filters`                      | `Hash`              | Pool filters.                                         |
+| `period`, `price`              |                     | The pool's period and exact price.                    |
+| `proxy_id`, `referrer_shop_id` | `Integer`, `String` | Showcase purchase of a seller's proxy: both together. |
+
+```ruby
+order = client.sale.order_many(filters: { geo_country: ["DE"] }, period: 1, price: "2.50")
+```
+
+Errors: `ApiError` 400 `Insufficient funds.` / `No proxies available to order`, `ApiError` with `status` 200 for a billing error (`Payment not found!`), `ValidationError`.
+
+## batch_order
+
+Queues the purchase of 2–10 proxies from one pool. A background job buys them; the created orders carry `batch_order_id`.
+
+```ruby
+batch_order(period: Integer, price: String, count: Integer, filters: nil) # => batch Hash
+```
+
+Batch: `{ "id", "user_id", "filters", "period", "price", "count", "status", "created_at", "updated_at" }`; `status` is `"new"` in this answer.
+
+```ruby
+batch = client.sale.batch_order(filters: { geo_country: ["US"] }, period: 7, price: "5.00", count: 3)
+```
+
+Errors: `ApiError` 400 `Insufficient funds.` / `No proxies available to order`, `ApiError` status 200 (billing), `ValidationError`.
+
+## subscribe
+
+E-mail notification once matching proxies are in stock.
+
+```ruby
+subscribe(email: String, filters: nil, period: nil) # => subscription Hash
+```
+
+An identical open subscription is returned unchanged. Subscription: `{ "id", "user_id", "email", "filters", "period", "check_at", "satisfied_at", "created_at", "updated_at" }`.
+
+```ruby
+sub = client.sale.subscribe(filters: { geo_country: ["FR"] }, email: "me@example.com")
+```
+
+Errors: `ApiError` 400 `Proxy in stock` (buy instead), `RateLimitError` with `retry_after` `nil` at 25 subscriptions, `ValidationError`.
+
+## deferred_orders
+
+Your deferred orders, not paginated.
+
+```ruby
+deferred_orders(status: nil, recent: nil) # => [deferred order Hash]
+```
+
+`recent: true` — only those updated within 30 minutes. `status`: `new`, `pending`, `success`, `missing`, `low_balance`, `failed`, `expired`.
+
+```ruby
+pending = client.sale.deferred_orders(status: "pending")
+```
+
+## create_deferred_order
+
+Saves a purchase to run after a balance top-up that references its id. No balance check, no debit now.
+
+```ruby
+create_deferred_order(period: Integer, price: String, filters: nil, proxy_id: nil, referrer_shop_id: nil) # => deferred order Hash
+```
+
+Deferred order: `{ "id", "user_id", "payment_order_id", "shop_user_id", "proxy_id", "filters", "period", "price", "test_allow_real", "status", "order_id", "created_at", "updated_at" }`.
+
+```ruby
+deferred = client.sale.create_deferred_order(filters: { geo_country: ["DE"] }, period: 30, price: "40.00")
+```
+
+Errors: `ApiError` 400 `No proxies available to order` (no pool at this price), `ValidationError`.
+
+
+# Testing
+
+`OnlineProxy::MockOnlineProxy` is an in-process fake of the OnlineProxy API that ships with the gem. It is a transport that answers like the real backend — same shapes, same statuses and messages, `Retry-After` on cooldowns — and keeps a balance, offers, orders and their rotation times. Your code talks to a normal `OnlineProxy::Client`, so nothing in it changes for tests. It is deterministic: ids, logins, ports and rotation tokens come from a counter, and time stands still until you call `advance_clock`.
+
+## Setup
+
+```ruby
+require "onlineproxy" # MockOnlineProxy is autoloaded on first use; `require "onlineproxy/mock"` works too
+
+mock = OnlineProxy::MockOnlineProxy.new(balance: "10.00")
+client = mock.client # an OnlineProxy::Client wired to the mock
+```
+
+```ruby
+OnlineProxy::MockOnlineProxy.new(api_key: "mock-key", balance: "100.00", offers: nil, clock: nil)
+```
+
+| Option    | Default                             | Description                                                                                         |
+| --------- | ----------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `api_key` | `"mock-key"`                        | Token the mock accepts. `mock.client` uses it; `mock.client(api_key: "x")` tests a wrong one (401). |
+| `balance` | `"100.00"`                          | Starting balance, USD, a decimal String.                                                            |
+| `offers`  | DE private and US shared, see below | What is on sale.                                                                                    |
+| `clock`   | `2026-01-01T00:00:00Z`              | Start of the mock clock, a `Time` or an ISO-8601 String; it moves only with `advance_clock`.        |
+
+An offer is a Hash: `{ country:, type:, operator:, city:, region: nil, protocol: ["http", "socks5"], prices: { 1 => "2.50" }, stock:, city_rotation: nil }` (`region` defaults to the city, `city_rotation` to `true` for private). Defaults:
+
+| country | type      | operator / city    | prices (1 / 7 / 30 days)   | stock | city rotation |
+| ------- | --------- | ------------------ | -------------------------- | ----- | ------------- |
+| `DE`    | `private` | Vodafone / Berlin  | `2.50` / `12.00` / `40.00` | 5     | yes           |
+| `US`    | `shared`  | Verizon / New York | `0.90` / `5.00` / `18.00`  | 5     | no            |
+
+`mock.client(**options)` takes the usual [client options](https://on-org.github.io/onlineproxy-ruby-api/#client-options) except `transport:`. To build the client yourself, pass `mock.transport` (the mock itself) as `transport:`; any `base_url` works:
+
+```ruby
+mock = OnlineProxy::MockOnlineProxy.new
+client = OnlineProxy::Client.new(api_key: "mock-key", transport: mock.transport)
+```
+
+## A full example
+
+Buy a proxy, rotate its IP, hit the 120-second cooldown, move the clock, rotate again. No sleeping: the cooldown follows the mock clock.
+
+```ruby
+require "minitest/autorun"
+require "onlineproxy"
+
+class RotateTest < Minitest::Test
+  def test_rotates_waits_out_the_cooldown_rotates_again
+    mock = OnlineProxy::MockOnlineProxy.new(balance: "10.00")
+    client = mock.client
+
+    tariff = client.client.tariffs(geo_country: ["DE"]).first
+    proxy = client.client.order(filters: { geo_country: ["DE"] }, period: tariff["period"], price: tariff["price"])
+    assert_equal "7.50", mock.balance
+
+    client.client.rotate(proxy["rotate_ip_url"])
+    error = assert_raises(OnlineProxy::RateLimitError) { client.client.rotate(proxy["rotate_ip_url"]) }
+    assert_equal 120, error.retry_after
+
+    mock.advance_clock(120)
+    assert client.client.rotate(proxy["rotate_ip_url"])
+  end
+end
+```
+
+## Errors
+
+`fail_next(status, body = nil, path: nil)` makes the next request (or the next one to `path`, relative to `/api/`) answer that status. Without a body it sends the server's default: `{"message": "Unauthenticated."}` for 401, `Too Many Attempts.` plus `Retry-After: 60` for 429, `Banned` for 456, `{message, errors: {}}` for 422. `fail_next(200, { "error" => "WARNING_LOW_BALANCE" })` reproduces the billing answer the server sends with HTTP 200. `fail_next_transport(status: 502, path: nil)` makes the next request fail with a non-JSON body (`TransportError`).
+
+```ruby
+def test_maps_server_failures_to_typed_errors
+  mock = OnlineProxy::MockOnlineProxy.new
+  client = mock.client
+
+  mock.fail_next(456)
+  assert_raises(OnlineProxy::BannedError) { client.client.balance }
+
+  mock.fail_next(200, { "error" => "WARNING_LOW_BALANCE" }, path: "v1/sale/order")
+  error = assert_raises(OnlineProxy::ApiError) { client.sale.order_many(period: 1, price: "2.50") }
+  assert_equal [200, "WARNING_LOW_BALANCE"], [error.status, error.message]
+
+  mock.fail_next_transport(status: 503)
+  assert_raises(OnlineProxy::TransportError) { client.client.balance }
+
+  assert_equal({ "balance" => "100.00" }, client.client.balance) # one-shot
+end
+```
+
+The state produces the real errors too: 401 `Unauthenticated.` without a valid token, 404 `Order not found.` for an unknown id, 422 with `errors` for invalid parameters, 400 `No proxies available to order` for a wrong price or no stock, `Low Balance` / `Insufficient funds.` when the balance is short, `Order is not on sale` / `Proxy expired.` for an expired order, 429 with `Retry-After` on the rotation cooldowns (token 120 s, order 60 s, city 180 s).
+
+## Inspecting requests
+
+`mock.requests` lists every request received as `{ method:, path:, query:, body:, headers: }`: `path` relative to `/api/`, `query` with String keys (repeated `geo_country[]` values as an Array), `body` the parsed JSON (`nil` without one), header names lowercase.
+
+```ruby
+def test_sends_filters_with_brackets
+  mock = OnlineProxy::MockOnlineProxy.new
+  mock.client.client.tariffs(geo_country: %w[DE US])
+
+  request = mock.requests.first
+  assert_equal ["GET", "client/v1/tariffs", { "geo_country[]" => %w[DE US] }], request.values_at(:method, :path, :query)
+  assert_equal "Bearer mock-key", request[:headers]["authorization"]
+end
+```
+
+## Control API
+
+| Member                                        | Description                                                                                                           |
+| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `client(**options)`                           | A normal `OnlineProxy::Client` wired to the mock.                                                                     |
+| `transport`                                   | The mock itself (it implements `call(method, url, headers, body, timeout)`).                                          |
+| `set_balance(amount)` / `balance`             | Set / read the balance, a decimal String.                                                                             |
+| `add_offer(offer)`                            | Put an offer on sale.                                                                                                 |
+| `set_stock(country, type, count)`             | Set the stock of an offer; raises `ArgumentError` for an unknown one.                                                 |
+| `advance_clock(seconds)`                      | Move time forward: cooldowns run down, orders expire.                                                                 |
+| `expire(order_id)`                            | The order ends now.                                                                                                   |
+| `fail_next(status, body = nil, path: nil)`    | The next request answers that status and body.                                                                        |
+| `fail_next_transport(status: 502, path: nil)` | The next request fails with a non-JSON body.                                                                          |
+| `orders`                                      | Copies of the bought orders (`MockOnlineProxy::Order` Structs: `id`, `stop_at`, `batch_order_id`, …), for assertions. |
+| `requests`                                    | Log of the requests received (a copy).                                                                                |
+| `reset`                                       | Back to the constructor's state (balance, offers, clock).                                                             |
+
+## What the mock does
+
+- **Client API**: `filters` lists the values of offers in stock (`geo_country` arrives as an object with numeric keys when there are more than two countries, as on the server — the client normalizes it); `tariffs` gives the minimum price per period; `order` takes the exact minimum price, charges the balance and lowers the stock; `proxies` splits active and expired by the clock; `update_proxy` validates the frequencies; fingerprints work on private proxies only.
+- **Sale**: `catalog`, `countries`, `pools` and `offer` are derived from the offers; `order_many` buys at an exact pool price; `batch_order` buys all `count` at once or answers 400; showcase purchases (`proxy_id`) are not modelled (422 `The proxy_id is invalid.`); subscriptions and deferred orders are stored (deferred ones stay `new`: nothing links them to a top-up).
+- **Orders**: paginated 15 per page with `links`/`meta`; `external_ip` is `192.0.2.<id mod 256>`; `vpn_config` is a `text/plain` `config.ovpn`; `change_protocol` switches protocol and port (at most twice); `recover` succeeds at once; `feedback` answers 201, then 200.
+- **Account**: `payment` amounts are numbers, bonus `nil`; `check_balance` uses the money balance only; `periods` `[1, 7, 14, 30]`; `fee` 30 % / `0.30`.
+- Not imitated: the global rate limits (60/120 per minute), bonuses, reboot intervals of recoveries, another account's resources (403).
