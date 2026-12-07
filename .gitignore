@@ -1,0 +1,18 @@
+/.bundle/
+/vendor/
+/pkg/
+/coverage/
+/doc/
+/.yardoc
+/tmp/
+*.gem
+# Library: the lockfile is not committed, CI resolves per Ruby version.
+/Gemfile.lock
+.DS_Store
+
+# docs site (standalone package in docs/)
+/docs/node_modules
+/docs/.nuxt
+/docs/.output
+/docs/.data
+/docs/dist
